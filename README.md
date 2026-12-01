@@ -234,3 +234,92 @@ Como desarrollar el modelo E - R, la estructura de una base de datos. a realizar
 - Comprobé que la estructura (PK, FK, UNIQUE, CHECK y ENUM) solo protege las reglas de una fila. Las que comparan varias filas, como el cruce de citas, la alergia o la tarifa del día, necesitaron funciones, procedimientos y triggers.
 - Los tres problemas de octubre quedaron controlados por la base: `sp_agendar_cita` impide citas cruzadas, T-5 bloquea medicamentos a los que el paciente es alérgico, y la cartera cuadra porque el precio se copia en la factura y los estados los ponen T-4 y E-4.
 - Con roles y procedimientos `SQL SECURITY DEFINER`, cada área solo puede hacer lo que le corresponde y de la forma controlada.
+
+
+
+
+
+
+
+## 12. Programa de crónicos
+
+### 12.1 El problema
+
+La IPS quiere hacer seguimiento a sus pacientes con hipertensión (I10) y diabetes (E11). Cada paciente se inscribe en un programa con un médico tratante y un intervalo de control de 30, 60 o 90 días. En cada control se miden indicadores (presión, glucosa, HbA1c, IMC, LDL) y se comparan con las metas del comité. Enfermería recibe alertas cuando un valor sale de la meta o cuando un paciente lleva demasiado tiempo sin control.
+
+### 12.2 Cómo ejecutarlo
+
+Primero se cargan los scripts 01 a 08 del proyecto y después el del examen:
+
+```sql
+SOURCE sql/09_examen_cronicos.sql;
+```
+
+El archivo corre completo. Tiene 15 errores provocados, y cada uno va precedido de su comentario `-- ⚠️ ESPERADO`: 6 en el DML, 8 en el procedimiento y 1 en el trigger. La fecha de corte es 2026-11-30, y ningún objeto usa `CURDATE()` ni `NOW()`.
+
+### 12.3 Tablas nuevas y llaves foráneas
+
+| Tabla | Para qué | FK |
+|---|---|---|
+| `program_goals` | Metas por programa e indicador | (ninguna; se cruza por `program` + `indicator`) |
+| `program_enrollments` | Inscripción de un paciente en un programa | `patients`, `doctors` |
+| `program_controls` | Controles programados y su resultado | `program_enrollments`, `attentions` (solo MEDICINA) |
+| `control_measurements` | Valores medidos en cada control | `program_controls` |
+| `program_alerts` | Alertas FUERA_DE_META y SIN_CONTROL | `program_enrollments`, `control_measurements` |
+
+El estado "fuera de meta" no se guarda en las mediciones, porque se calcula comparando con `program_goals` (3FN). Tampoco guardé la unidad en las metas, porque depende solo del indicador (2FN).
+
+### 12.4 Reglas: estructura vs. objetos
+
+| Regla | Dónde |
+|---|---|
+| Un paciente no se inscribe dos veces al mismo programa | `UNIQUE (patient_id, program)` |
+| Intervalo de 30, 60 o 90 días | `CHECK` |
+| EGRESADA si y solo si tiene fecha y motivo de egreso | `CHECK ((A) = (B))` |
+| REALIZADO si y solo si tiene fecha de realización | `CHECK` |
+| Solo los controles MEDICINA se enlazan con una atención | `CHECK` + `UNIQUE (attention_id)` |
+| Un indicador por control y valores mayores que 0 | `UNIQUE` + `CHECK` |
+| FUERA_DE_META siempre apunta a su medición | `CHECK` + `UNIQUE (measurement_id)` |
+| Solo se inscribe con diagnóstico previo, médico activo y paciente vivo | `sp_inscribir_paciente_cronico` |
+| La inscripción y su primer control se crean juntos o no se crea ninguno | Transacción en el procedimiento |
+| Solo se registran mediciones en controles REALIZADO | `trg_control_measurements_after_insert` |
+| Un valor fuera de meta genera su alerta automáticamente | `trg_control_measurements_after_insert` |
+| Controles vencidos pasan a INCUMPLIDO y los atrasados reciben alerta sin duplicarse | `evt_alertar_sin_control_diario` |
+
+**Paciente activo:** la tabla `patients` no tiene columna de estado y el examen no permite modificarla. Por eso tomé como inactivo a quien tiene una inscripción egresada por FALLECIMIENTO.
+
+### 12.5 Características de la función
+
+| Función | Características | Por qué |
+|---|---|---|
+| `fn_dias_sin_control` | `NOT DETERMINISTIC`, `READS SQL DATA` | Lee `program_enrollments` y `program_controls`. Con los mismos parámetros, el resultado cambia si se registra un control nuevo. |
+
+### 12.6 Rol de enfermería
+
+`rol_enfermeria_cronicos`, asignado al usuario `enfermera_medicita@localhost`:
+
+| Puede | No puede |
+|---|---|
+| Consultar las 5 tablas del programa | `DELETE` en cualquier tabla → **1142** |
+| Agendar controles y actualizar su estado, fecha y nota | Cambiar metas → **1142** |
+| Registrar mediciones | Ver el correo o el documento del paciente → **1143** |
+| Gestionar alertas (estado, fecha y nota) | Insertar inscripciones directo → **1142** (debe usar el procedimiento) |
+| `EXECUTE` de la función y del procedimiento del programa | Ver facturas → **1142**; `CALL sp_facturar_atencion` → **1370** |
+
+![Evidencia del rol de enfermería](capturas/dcl_enfermera.png)
+
+### 12.7 Diagrama actualizado
+
+Lo regeneré por ingeniería inversa en Workbench 8.0 con las 5 tablas nuevas.
+
+![Diagrama lógico con el programa de crónicos](diagramas/00_diagrama_logico.png)
+
+### 12.8 Evidencias del trigger y del evento
+
+**Trigger:** una glucosa de 182 en un control realizado genera la alerta, y una HbA1c de 6.2 no la genera. Las alertas pasan de 13 a 14.
+
+![Trigger de alertas fuera de meta](capturas/trigger_cronicos.png)
+
+**Evento:** el control vencido de Gloria pasa a INCUMPLIDO y se crea su alerta SIN_CONTROL. Al dispararlo otra vez, las alertas siguen en 15, así que no duplica. Al final queda DISABLED.
+
+![Evento de alertas sin control](capturas/evento_cronicos.png)
