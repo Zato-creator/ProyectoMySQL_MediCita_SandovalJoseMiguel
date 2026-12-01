@@ -402,3 +402,52 @@ WHERE pe.program = 'HIPERTENSION'
   AND pe.status = 'ACTIVA'
 ORDER BY (estado = 'FUERA_DE_META') DESC, u.sistolica DESC, paciente;
 
+
+
+
+
+-- ---------------------------------------------------------------------
+-- 4.1 Función fn_dias_sin_control(p_inscripcion, p_fecha)
+--     NOT DETERMINISTIC + READS SQL DATA: lee program_enrollments y program_controls,
+--     y con los mismos parámetros puede dar otro resultado si se registra un control nuevo.
+-- ---------------------------------------------------------------------
+DROP FUNCTION IF EXISTS fn_dias_sin_control;
+
+DELIMITER $$
+
+CREATE FUNCTION fn_dias_sin_control(p_inscripcion BIGINT, p_fecha DATE)
+RETURNS INT
+NOT DETERMINISTIC
+READS SQL DATA
+BEGIN
+    DECLARE v_inscrita DATE;
+    DECLARE v_ultimo DATE;
+
+    SELECT enrolled_on INTO v_inscrita
+    FROM program_enrollments
+    WHERE id = p_inscripcion;
+
+    IF v_inscrita IS NULL THEN
+        RETURN NULL;                      -- la inscripción no existe
+    END IF;
+
+    SELECT MAX(DATE(performed_at)) INTO v_ultimo
+    FROM program_controls
+    WHERE enrollment_id = p_inscripcion
+      AND status = 'REALIZADO'
+      AND DATE(performed_at) <= p_fecha;  -- los controles posteriores a la fecha no cuentan
+
+    RETURN DATEDIFF(p_fecha, COALESCE(v_ultimo, v_inscrita));
+END $$
+
+DELIMITER ;
+
+-- Pruebas
+SELECT fn_dias_sin_control(3,  '2026-11-30') AS atrasado;           -- 53: Gustavo, último control 2026-10-08, intervalo 30
+SELECT fn_dias_sin_control(7,  '2026-11-30') AS nunca_controlado;   -- 87: Gloria, cuenta desde la inscripción (2026-09-04)
+SELECT fn_dias_sin_control(10, '2026-11-30') AS al_dia;             -- 2: Natalia, último control 2026-11-28
+SELECT fn_dias_sin_control(6,  '2026-11-01') AS fecha_anterior;     -- 17: Ernesto; el control del 10-nov no cuenta, toma el del 15-oct
+SELECT fn_dias_sin_control(999, '2026-11-30') AS no_existe;         -- NULL
+
+
+
