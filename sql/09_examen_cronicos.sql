@@ -86,3 +86,141 @@ CREATE TABLE program_alerts (
     FOREIGN KEY (enrollment_id) REFERENCES program_enrollments(id),
     FOREIGN KEY (measurement_id) REFERENCES control_measurements(id)
 );
+
+
+
+
+
+
+/* =====================================================================
+   2. DML · datos semilla
+   ===================================================================== */
+
+-- 2.1 Búsqueda activa: diagnósticos secundarios en atenciones que ya existen
+--     (único cambio permitido en tablas existentes).
+--     Sophie Martin (paciente 15) toma antihipertensivos: I10 en su atención 98 (2026-11-12).
+--     Juliana Rey (paciente 20): E11 en su atención 92 (2026-11-09).
+INSERT INTO attention_diagnoses (attention_id, cie10_code_id, is_primary)
+SELECT 98, id, NULL FROM cie10_codes WHERE code = 'I10';
+INSERT INTO attention_diagnoses (attention_id, cie10_code_id, is_primary)
+SELECT 92, id, NULL FROM cie10_codes WHERE code = 'E11';
+
+-- 2.2 Metas aprobadas por el comité (las 10 de la entrevista, tal cual)
+INSERT INTO program_goals (program, indicator, min_value, max_value) VALUES
+('HIPERTENSION', 'PRESION_SISTOLICA',  NULL,  139.00),
+('HIPERTENSION', 'PRESION_DIASTOLICA', NULL,   89.00),
+('HIPERTENSION', 'IMC',               18.50,   24.90),
+('HIPERTENSION', 'COLESTEROL_LDL',     NULL,  129.00),
+('DIABETES',     'GLUCOSA_AYUNAS',    80.00,  130.00),
+('DIABETES',     'HBA1C',              NULL,    6.90),
+('DIABETES',     'PRESION_SISTOLICA',  NULL,  139.00),
+('DIABETES',     'PRESION_DIASTOLICA', NULL,   89.00),
+('DIABETES',     'IMC',               18.50,   24.90),
+('DIABETES',     'COLESTEROL_LDL',     NULL,   99.00);
+
+-- 2.3 Inscripciones. Cada paciente tiene su diagnóstico en una atención de esa fecha o anterior.
+INSERT INTO program_enrollments
+    (patient_id, program, doctor_id, enrolled_on, control_interval_days, status, discharged_on, discharge_reason)
+VALUES
+(1,  'HIPERTENSION', 1, '2026-09-07', 30, 'ACTIVA',   NULL,         NULL),            -- 1  Rosa: en los dos programas
+(1,  'DIABETES',     1, '2026-10-05', 60, 'ACTIVA',   NULL,         NULL),            -- 2  Rosa
+(4,  'HIPERTENSION', 3, '2026-09-08', 30, 'ACTIVA',   NULL,         NULL),            -- 3  Gustavo: atrasado con controles
+(5,  'DIABETES',     4, '2026-10-12', 30, 'ACTIVA',   NULL,         NULL),            -- 4  Martha
+(5,  'HIPERTENSION', 4, '2026-10-12', 60, 'ACTIVA',   NULL,         NULL),            -- 5  Martha
+(9,  'HIPERTENSION', 3, '2026-09-14', 30, 'ACTIVA',   NULL,         NULL),            -- 6  Ernesto: su última presión viene de una consulta
+(13, 'DIABETES',     1, '2026-09-04', 60, 'ACTIVA',   NULL,         NULL),            -- 7  Gloria: nunca ha tenido un control realizado
+(18, 'DIABETES',     5, '2026-09-09', 90, 'EGRESADA', '2026-11-20', 'TRASLADO'),      -- 8  Fabio: egresado
+(21, 'HIPERTENSION', 3, '2026-09-09', 60, 'EGRESADA', '2026-11-15', 'FALLECIMIENTO'), -- 9  Yorman: falleció
+(24, 'HIPERTENSION', 1, '2026-09-11', 90, 'ACTIVA',   NULL,         NULL),            -- 10 Natalia: al día
+(8,  'HIPERTENSION', 3, '2026-11-23', 30, 'ACTIVA',   NULL,         NULL);            -- 11 María Fernanda: recién inscrita
+
+-- 2.4 Controles: los 4 estados, MEDICINA enlazado con atención y PROGRAMADO en diciembre
+INSERT INTO program_controls
+    (enrollment_id, control_type, scheduled_date, status, performed_at, attention_id, notes)
+VALUES
+(1,  'ENFERMERIA', '2026-10-07', 'REALIZADO',  '2026-10-07 08:30:00', NULL, 'Primer control'),           -- 1
+(1,  'MEDICINA',   '2026-11-09', 'REALIZADO',  '2026-11-09 09:00:00', 90,   'Control en consulta'),      -- 2
+(1,  'ENFERMERIA', '2026-12-09', 'PROGRAMADO', NULL,                  NULL, NULL),                       -- 3
+(2,  'MEDICINA',   '2026-11-18', 'REALIZADO',  '2026-11-18 10:00:00', 102,  'Control en consulta'),      -- 4
+(2,  'ENFERMERIA', '2027-01-17', 'PROGRAMADO', NULL,                  NULL, NULL),                       -- 5
+(3,  'ENFERMERIA', '2026-10-08', 'REALIZADO',  '2026-10-08 08:00:00', NULL, NULL),                       -- 6
+(3,  'ENFERMERIA', '2026-11-08', 'INCUMPLIDO', NULL,                  NULL, 'No asistió'),               -- 7
+(3,  'ENFERMERIA', '2026-12-03', 'PROGRAMADO', NULL,                  NULL, NULL),                       -- 8
+(4,  'ENFERMERIA', '2026-11-11', 'REALIZADO',  '2026-11-11 07:30:00', NULL, NULL),                       -- 9
+(4,  'ENFERMERIA', '2026-11-25', 'PROGRAMADO', NULL,                  NULL, NULL),                       -- 10 vencido
+(5,  'ENFERMERIA', '2026-11-11', 'REALIZADO',  '2026-11-11 07:45:00', NULL, NULL),                       -- 11
+(5,  'ENFERMERIA', '2026-10-20', 'CANCELADO',  NULL,                  NULL, 'Paciente de viaje'),        -- 12
+(6,  'ENFERMERIA', '2026-10-15', 'REALIZADO',  '2026-10-15 08:15:00', NULL, NULL),                       -- 13
+(6,  'ENFERMERIA', '2026-11-10', 'REALIZADO',  '2026-11-10 08:20:00', NULL, NULL),                       -- 14
+(6,  'ENFERMERIA', '2026-12-10', 'PROGRAMADO', NULL,                  NULL, NULL),                       -- 15
+(7,  'ENFERMERIA', '2026-10-15', 'INCUMPLIDO', NULL,                  NULL, 'No contestó'),              -- 16
+(7,  'ENFERMERIA', '2026-11-20', 'PROGRAMADO', NULL,                  NULL, NULL),                       -- 17 vencido
+(8,  'ENFERMERIA', '2026-10-09', 'REALIZADO',  '2026-10-09 09:00:00', NULL, NULL),                       -- 18
+(8,  'ENFERMERIA', '2026-11-10', 'CANCELADO',  NULL,                  NULL, 'Traslado a otra IPS'),      -- 19
+(9,  'ENFERMERIA', '2026-10-09', 'REALIZADO',  '2026-10-09 09:30:00', NULL, NULL),                       -- 20
+(10, 'ENFERMERIA', '2026-11-28', 'REALIZADO',  '2026-11-28 09:00:00', NULL, NULL),                       -- 21
+(11, 'ENFERMERIA', '2026-12-23', 'PROGRAMADO', NULL,                  NULL, NULL);                       -- 22
+
+-- 2.5 Mediciones (todas de controles REALIZADO). Las que salen de meta van marcadas con ✗.
+INSERT INTO control_measurements (control_id, indicator, value) VALUES
+(1,  'PRESION_SISTOLICA', 135),  (1,  'PRESION_DIASTOLICA', 85),  (1,  'IMC', 26.10),           -- ✗ IMC   (id 1-3)
+(2,  'PRESION_SISTOLICA', 148),  (2,  'PRESION_DIASTOLICA', 92),                                -- ✗ ✗     (id 4-5)
+(2,  'COLESTEROL_LDL', 120),     (2,  'GLUCOSA_AYUNAS', 140),                                   -- glucosa sin meta en HTA (id 6-7)
+(4,  'GLUCOSA_AYUNAS', 128),     (4,  'HBA1C', 7.40),                                           -- ✗ HbA1c (id 8-9)
+(4,  'PRESION_SISTOLICA', 132),  (4,  'COLESTEROL_LDL', 110),                                   -- ✗ LDL   (id 10-11)
+(6,  'PRESION_SISTOLICA', 152),  (6,  'PRESION_DIASTOLICA', 95),                                -- ✗ ✗     (id 12-13)
+(9,  'GLUCOSA_AYUNAS', 75),      (9,  'HBA1C', 6.50),  (9, 'IMC', 24.90),                       -- ✗ glucosa (bajo el mínimo) (id 14-16)
+(11, 'PRESION_SISTOLICA', 139),  (11, 'PRESION_DIASTOLICA', 89), (11, 'COLESTEROL_LDL', 135),   -- en el límite; ✗ LDL (id 17-19)
+(13, 'PRESION_SISTOLICA', 145),                                                                 -- ✗       (id 20)
+(14, 'PRESION_SISTOLICA', 142),  (14, 'PRESION_DIASTOLICA', 88),                                -- ✗ sistólica (id 21-22)
+(18, 'GLUCOSA_AYUNAS', 160),                                                                    -- ✗       (id 23)
+(20, 'PRESION_SISTOLICA', 130),                                                                 --         (id 24)
+(21, 'PRESION_SISTOLICA', 128),  (21, 'PRESION_DIASTOLICA', 80), (21, 'IMC', 23.50);            --         (id 25-27)
+
+-- 2.6 Alertas: una FUERA_DE_META por cada medición ✗ (el trigger aún no existe) y una SIN_CONTROL
+INSERT INTO program_alerts
+    (enrollment_id, alert_type, measurement_id, alert_at, detail, status, managed_at, management_note)
+VALUES
+(1, 'FUERA_DE_META', 3,  '2026-10-07 08:30:00', 'IMC = 26.10; meta 18.50 a 24.90',          'GESTIONADA', '2026-10-08 10:00:00', 'Se remite a nutrición'),
+(1, 'FUERA_DE_META', 4,  '2026-11-09 09:00:00', 'PRESION_SISTOLICA = 148.00; meta máx. 139', 'ABIERTA',    NULL, NULL),
+(1, 'FUERA_DE_META', 5,  '2026-11-09 09:00:00', 'PRESION_DIASTOLICA = 92.00; meta máx. 89',  'ABIERTA',    NULL, NULL),
+(2, 'FUERA_DE_META', 9,  '2026-11-18 10:00:00', 'HBA1C = 7.40; meta máx. 6.90',              'ABIERTA',    NULL, NULL),
+(2, 'FUERA_DE_META', 11, '2026-11-18 10:00:00', 'COLESTEROL_LDL = 110.00; meta máx. 99',     'ABIERTA',    NULL, NULL),
+(3, 'FUERA_DE_META', 12, '2026-10-08 08:00:00', 'PRESION_SISTOLICA = 152.00; meta máx. 139', 'GESTIONADA', '2026-10-09 09:00:00', 'Se llamó; cita con su médico'),
+(3, 'FUERA_DE_META', 13, '2026-10-08 08:00:00', 'PRESION_DIASTOLICA = 95.00; meta máx. 89',  'GESTIONADA', '2026-10-09 09:00:00', 'Se llamó; cita con su médico'),
+(4, 'FUERA_DE_META', 14, '2026-11-11 07:30:00', 'GLUCOSA_AYUNAS = 75.00; meta 80 a 130',     'ABIERTA',    NULL, NULL),
+(5, 'FUERA_DE_META', 19, '2026-11-11 07:45:00', 'COLESTEROL_LDL = 135.00; meta máx. 129',    'ABIERTA',    NULL, NULL),
+(6, 'FUERA_DE_META', 20, '2026-10-15 08:15:00', 'PRESION_SISTOLICA = 145.00; meta máx. 139', 'GESTIONADA', '2026-10-16 11:00:00', 'Ajuste de medicamento'),
+(6, 'FUERA_DE_META', 21, '2026-11-10 08:20:00', 'PRESION_SISTOLICA = 142.00; meta máx. 139', 'ABIERTA',    NULL, NULL),
+(8, 'FUERA_DE_META', 23, '2026-10-09 09:00:00', 'GLUCOSA_AYUNAS = 160.00; meta 80 a 130',    'GESTIONADA', '2026-10-10 08:00:00', 'Educación en dieta'),
+(3, 'SIN_CONTROL',   NULL, '2026-11-15 06:00:00', '38 días sin control; intervalo 30',       'ABIERTA',    NULL, NULL);
+
+-- 2.7 UPDATE con su SELECT previo: Luz Dary gestiona la alerta de sistólica de Rosa
+SELECT id, alert_type, detail, status, managed_at FROM program_alerts WHERE id = 2;
+UPDATE program_alerts
+SET status = 'GESTIONADA', managed_at = '2026-11-10 15:00:00', management_note = 'Se llamó; control médico en 15 días'
+WHERE id = 2;
+SELECT id, alert_type, detail, status, managed_at FROM program_alerts WHERE id = 2;
+
+-- 2.8 Errores provocados
+-- ⚠️ ESPERADO: ERROR 1062 (23000): Duplicate entry '1-HIPERTENSION' for key 'program_enrollments.patient_id'
+INSERT INTO program_enrollments (patient_id, program, doctor_id, enrolled_on, control_interval_days)
+VALUES (1, 'HIPERTENSION', 3, '2026-11-01', 30);
+
+-- ⚠️ ESPERADO: ERROR 3819 (HY000): Check constraint 'program_enrollments_chk_1' is violated. (intervalo de 45 días)
+INSERT INTO program_enrollments (patient_id, program, doctor_id, enrolled_on, control_interval_days)
+VALUES (23, 'HIPERTENSION', 3, '2026-11-25', 45);
+
+-- ⚠️ ESPERADO: ERROR 3819 (HY000): Check constraint 'program_controls_chk_1' is violated. (REALIZADO sin fecha de realización)
+INSERT INTO program_controls (enrollment_id, control_type, scheduled_date, status, performed_at)
+VALUES (10, 'ENFERMERIA', '2026-12-28', 'REALIZADO', NULL);
+
+-- ⚠️ ESPERADO: ERROR 3819 (HY000): Check constraint 'control_measurements_chk_1' is violated. (valor 0)
+INSERT INTO control_measurements (control_id, indicator, value) VALUES (21, 'COLESTEROL_LDL', 0);
+
+-- ⚠️ ESPERADO: ERROR 1062 (23000): Duplicate entry '21-PRESION_SISTOLICA' for key 'control_measurements.control_id'
+INSERT INTO control_measurements (control_id, indicator, value) VALUES (21, 'PRESION_SISTOLICA', 125);
+
+-- ⚠️ ESPERADO: ERROR 3819 (HY000): Check constraint 'program_alerts_chk_1' is violated. (FUERA_DE_META sin medición)
+INSERT INTO program_alerts (enrollment_id, alert_type, measurement_id, alert_at, detail)
+VALUES (1, 'FUERA_DE_META', NULL, '2026-11-30 08:00:00', 'Sin medición');
