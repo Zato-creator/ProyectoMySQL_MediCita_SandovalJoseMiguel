@@ -820,4 +820,48 @@ SELECT COUNT(*) AS total_alertas_2 FROM program_alerts;                  -- 15: 
 
 ALTER EVENT evt_alertar_sin_control_diario DISABLE;
 SELECT event_name, status, last_executed FROM information_schema.events
-WHERE event_schema = 'medicita_ips' AND event_name = 'evt_alertar_sin_control_diario';  -- DISABLED
+WHERE event_schema = 'medicita_ips' AND event_name = 'evt_alertar_sin_control_diario';  -- DISABLE
+
+
+
+
+
+
+/* =====================================================================
+   5. DCL · rol de enfermería del programa
+   ===================================================================== */
+
+DROP USER IF EXISTS 'enfermera_medicita'@'localhost';
+DROP ROLE IF EXISTS 'rol_enfermeria_cronicos';
+
+CREATE ROLE 'rol_enfermeria_cronicos';
+
+-- Consultar las 5 tablas del programa (sin DELETE en ninguna; sin UPDATE en metas)
+GRANT SELECT ON medicita_ips.program_goals        TO 'rol_enfermeria_cronicos';
+GRANT SELECT ON medicita_ips.program_enrollments  TO 'rol_enfermeria_cronicos';
+GRANT SELECT ON medicita_ips.program_controls     TO 'rol_enfermeria_cronicos';
+GRANT SELECT ON medicita_ips.control_measurements TO 'rol_enfermeria_cronicos';
+GRANT SELECT ON medicita_ips.program_alerts       TO 'rol_enfermeria_cronicos';
+
+-- Programar controles y actualizar solo su estado, fecha de realización y nota
+GRANT INSERT ON medicita_ips.program_controls TO 'rol_enfermeria_cronicos';
+GRANT UPDATE (status, performed_at, notes) ON medicita_ips.program_controls TO 'rol_enfermeria_cronicos';
+
+-- Registrar mediciones (la alerta la inserta el trigger con los permisos de su creador)
+GRANT INSERT ON medicita_ips.control_measurements TO 'rol_enfermeria_cronicos';
+
+-- Gestionar alertas: solo estado, fecha de gestión y nota
+GRANT UPDATE (status, managed_at, management_note) ON medicita_ips.program_alerts TO 'rol_enfermeria_cronicos';
+
+-- Inscribir solo con el procedimiento (no tiene INSERT en program_enrollments) y usar la función
+GRANT EXECUTE ON PROCEDURE medicita_ips.sp_inscribir_paciente_cronico TO 'rol_enfermeria_cronicos';
+GRANT EXECUTE ON FUNCTION  medicita_ips.fn_dias_sin_control           TO 'rol_enfermeria_cronicos';
+
+-- Nombres de pacientes y médicos y teléfonos de pacientes; nada de documento, dirección ni correo
+GRANT SELECT (id, first_name, last_name) ON medicita_ips.patients TO 'rol_enfermeria_cronicos';
+GRANT SELECT (id, first_name, last_name) ON medicita_ips.doctors  TO 'rol_enfermeria_cronicos';
+GRANT SELECT (id, patient_id, phone_number, phone_type, is_primary) ON medicita_ips.patient_phones TO 'rol_enfermeria_cronicos';
+
+CREATE USER 'enfermera_medicita'@'localhost' IDENTIFIED BY 'Enfermera#2026';
+GRANT 'rol_enfermeria_cronicos' TO 'enfermera_medicita'@'localhost';
+SET DEFAULT ROLE 'rol_enfermeria_cronicos' TO 'enfermera_medicita'@'localhost';
