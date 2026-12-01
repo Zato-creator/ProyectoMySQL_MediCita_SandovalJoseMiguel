@@ -224,3 +224,181 @@ INSERT INTO control_measurements (control_id, indicator, value) VALUES (21, 'PRE
 -- ⚠️ ESPERADO: ERROR 3819 (HY000): Check constraint 'program_alerts_chk_1' is violated. (FUERA_DE_META sin medición)
 INSERT INTO program_alerts (enrollment_id, alert_type, measurement_id, alert_at, detail)
 VALUES (1, 'FUERA_DE_META', NULL, '2026-11-30 08:00:00', 'Sin medición');
+
+
+
+
+
+
+-- C1. Negocio: controles de diciembre de 2026 que siguen PROGRAMADO, para llamar a confirmar.
+--     Técnica: JOIN control → inscripción → paciente y médico; LEFT JOIN al teléfono principal
+--     (la condición is_primary va en el ON para que el control salga aunque no haya teléfono).
+SELECT
+    pc.scheduled_date                      AS fecha_control,
+    CONCAT(p.first_name, ' ', p.last_name) AS paciente,
+    ph.phone_number                        AS telefono_principal,
+    pe.program                             AS programa,
+    pc.control_type                        AS tipo_control,
+    CONCAT(d.first_name, ' ', d.last_name) AS medico_tratante
+FROM program_controls pc
+JOIN program_enrollments pe ON pe.id = pc.enrollment_id
+JOIN patients p             ON p.id  = pe.patient_id
+JOIN doctors d              ON d.id  = pe.doctor_id
+LEFT JOIN patient_phones ph ON ph.patient_id = p.id AND ph.is_primary = TRUE
+WHERE pc.status = 'PROGRAMADO'
+  AND pc.scheduled_date >= '2026-12-01'
+  AND pc.scheduled_date <  '2027-01-01'
+ORDER BY fecha_control, paciente;
+
+
+
+-- C2. Negocio: mediciones de controles realizados en noviembre de 2026 que quedaron fuera de la meta.
+--     Técnica: INNER JOIN con program_goals por programa E indicador (si no hay meta, la fila no sale);
+--     cada límite se compara solo si existe (IS NOT NULL), y los límites cuentan como "en meta".
+SELECT
+    DATE(pc.performed_at)                  AS fecha,
+    CONCAT(p.first_name, ' ', p.last_name) AS paciente,
+    pe.program                             AS programa,
+    cm.indicator                           AS indicador,
+    cm.value                               AS valor,
+    g.min_value                            AS meta_minima,
+    g.max_value                            AS meta_maxima
+FROM control_measurements cm
+JOIN program_controls pc    ON pc.id = cm.control_id
+JOIN program_enrollments pe ON pe.id = pc.enrollment_id
+JOIN patients p             ON p.id  = pe.patient_id
+JOIN program_goals g        ON g.program = pe.program AND g.indicator = cm.indicator
+WHERE pc.status = 'REALIZADO'
+  AND pc.performed_at >= '2026-11-01'
+  AND pc.performed_at <  '2026-12-01'
+  AND ( (g.min_value IS NOT NULL AND cm.value < g.min_value)
+     OR (g.max_value IS NOT NULL AND cm.value > g.max_value) )
+ORDER BY fecha, paciente, indicador;
+
+
+
+-- C3. Negocio: cumplimiento de controles por médico tratante (controles con fecha hasta el corte, sin cancelados).
+--     Técnica: GROUP BY por médico; SUM de condiciones para contar realizados y no realizados
+--     (INCUMPLIDO o PROGRAMADO vencido); porcentaje con ROUND(…, 2).
+SELECT
+    CONCAT(d.first_name, ' ', d.last_name)                       AS medico_tratante,
+    COUNT(*)                                                     AS controles_debidos,
+    SUM(pc.status = 'REALIZADO')                                 AS realizados,
+    SUM(pc.status IN ('INCUMPLIDO', 'PROGRAMADO'))               AS no_realizados,
+    ROUND(100 * SUM(pc.status = 'REALIZADO') / COUNT(*), 2)      AS porcentaje_cumplimiento
+FROM program_controls pc
+JOIN program_enrollments pe ON pe.id = pc.enrollment_id
+JOIN doctors d              ON d.id  = pe.doctor_id
+WHERE pc.scheduled_date <= '2026-11-30'
+  AND pc.status <> 'CANCELADO'
+GROUP BY d.id, d.first_name, d.last_name
+ORDER BY porcentaje_cumplimiento ASC, medico_tratante;
+
+
+
+
+
+
+-- C4. Negocio: pacientes con I10 o E11 confirmado que nunca entraron al programa que les corresponde
+--     (una inscripción egresada cuenta como "ya inscrito").
+--     Técnica: NOT EXISTS correlacionado por paciente y programa; el programa sale de un CASE sobre el código;
+--     MAX de la fecha para la atención más reciente con ese diagnóstico.
+SELECT
+    CONCAT(dt.code, ' ', p.document_number)               AS documento,
+    CONCAT(p.first_name, ' ', p.last_name)                AS paciente,
+    CASE c.code WHEN 'I10' THEN 'HIPERTENSION' ELSE 'DIABETES' END AS programa_sugerido,
+    MAX(DATE(at.started_at))                              AS ultimo_diagnostico
+FROM attention_diagnoses ad
+JOIN cie10_codes c     ON c.id  = ad.cie10_code_id
+JOIN attentions at     ON at.id = ad.attention_id
+JOIN appointments a    ON a.id  = at.appointment_id
+JOIN patients p        ON p.id  = a.patient_id
+JOIN document_types dt ON dt.id = p.document_type_id
+WHERE c.code IN ('I10', 'E11')
+  AND NOT EXISTS (
+      SELECT 1
+      FROM program_enrollments pe
+      WHERE pe.patient_id = p.id
+        AND pe.program = CASE c.code WHEN 'I10' THEN 'HIPERTENSION' ELSE 'DIABETES' END
+  )
+GROUP BY p.id, dt.code, p.document_number, p.first_name, p.last_name, c.code
+ORDER BY paciente, programa_sugerido;
+
+
+
+
+
+
+
+
+-- C5. Negocio: inscripciones activas atrasadas (más días sin control que su intervalo).
+--     Técnica: subconsulta en el FROM que calcula el último control realizado de cada inscripción
+--     (LEFT JOIN para que salgan las que nunca tuvieron uno) y COALESCE con la fecha de inscripción.
+SELECT
+    t.paciente,
+    t.programa,
+    t.intervalo_dias,
+    t.ultimo_control,
+    t.dias_sin_control,
+    t.dias_sin_control - t.intervalo_dias AS dias_de_atraso
+FROM (
+    SELECT
+        CONCAT(p.first_name, ' ', p.last_name) AS paciente,
+        pe.program                             AS programa,
+        pe.control_interval_days               AS intervalo_dias,
+        u.ultimo                               AS ultimo_control,
+        DATEDIFF('2026-11-30', COALESCE(u.ultimo, pe.enrolled_on)) AS dias_sin_control
+    FROM program_enrollments pe
+    JOIN patients p ON p.id = pe.patient_id
+    LEFT JOIN (
+        SELECT enrollment_id, MAX(DATE(performed_at)) AS ultimo
+        FROM program_controls
+        WHERE status = 'REALIZADO' AND performed_at < '2026-12-01'
+        GROUP BY enrollment_id
+    ) u ON u.enrollment_id = pe.id
+    WHERE pe.status = 'ACTIVA'
+) t
+WHERE t.dias_sin_control > t.intervalo_dias
+ORDER BY dias_de_atraso DESC, t.paciente;
+
+
+
+
+-- C6. ⭐ Bonificación. Negocio: última presión sistólica de cada inscrito activo en hipertensión,
+--     venga de un control del programa o de los signos vitales de una consulta.
+--     Técnica: CTE "tomas" que une (UNION ALL) las dos fuentes con su origen; ROW_NUMBER() por paciente
+--     ordenado por fecha descendente para quedarse con la más reciente; JOIN con la meta del programa.
+WITH tomas AS (
+    SELECT pe.patient_id, pc.performed_at AS tomada, 'PROGRAMA' AS origen, cm.value AS sistolica
+    FROM control_measurements cm
+    JOIN program_controls pc    ON pc.id = cm.control_id
+    JOIN program_enrollments pe ON pe.id = pc.enrollment_id
+    WHERE cm.indicator = 'PRESION_SISTOLICA'
+      AND pc.status = 'REALIZADO'
+      AND pc.performed_at < '2026-12-01'
+    UNION ALL
+    SELECT a.patient_id, vs.measured_at, 'CONSULTA', vs.systolic_bp
+    FROM vital_signs vs
+    JOIN attentions at  ON at.id = vs.attention_id
+    JOIN appointments a ON a.id  = at.appointment_id
+    WHERE vs.measured_at < '2026-12-01'
+),
+ultima AS (
+    SELECT t.*, ROW_NUMBER() OVER (PARTITION BY t.patient_id ORDER BY t.tomada DESC) AS n
+    FROM tomas t
+)
+SELECT
+    CONCAT(p.first_name, ' ', p.last_name) AS paciente,
+    u.tomada                               AS ultima_toma,
+    u.origen,
+    u.sistolica,
+    g.max_value                            AS meta_maxima,
+    CASE WHEN u.sistolica > g.max_value THEN 'FUERA_DE_META' ELSE 'EN_META' END AS estado
+FROM program_enrollments pe
+JOIN patients p      ON p.id = pe.patient_id
+JOIN ultima u        ON u.patient_id = pe.patient_id AND u.n = 1
+JOIN program_goals g ON g.program = 'HIPERTENSION' AND g.indicator = 'PRESION_SISTOLICA'
+WHERE pe.program = 'HIPERTENSION'
+  AND pe.status = 'ACTIVA'
+ORDER BY (estado = 'FUERA_DE_META') DESC, u.sistolica DESC, paciente;
+
