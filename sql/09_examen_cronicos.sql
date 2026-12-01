@@ -451,3 +451,373 @@ SELECT fn_dias_sin_control(999, '2026-11-30') AS no_existe;         -- NULL
 
 
 
+-- ---------------------------------------------------------------------
+-- 4.2 Procedimiento sp_inscribir_paciente_cronico
+--     "Paciente activo": la tabla patients no tiene columna de estado y no se puede modificar,
+--     así que se considera inactivo a quien tenga una inscripción egresada por FALLECIMIENTO.
+-- ---------------------------------------------------------------------
+DROP PROCEDURE IF EXISTS sp_inscribir_paciente_cronico;
+
+DELIMITER $$
+
+CREATE PROCEDURE sp_inscribir_paciente_cronico(
+    IN p_paciente BIGINT,
+    IN p_programa VARCHAR(20),
+    IN p_medico BIGINT,
+    IN p_fecha DATE,
+    IN p_intervalo_dias INT,
+    OUT p_inscripcion_id BIGINT
+)
+BEGIN
+    DECLARE v_codigo VARCHAR(7);
+
+    -- Si algo falla dentro de la transacción, se deshace todo y se muestra el error original.
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    SET p_inscripcion_id = NULL;
+
+    -- 1. El programa existe
+    IF p_programa IS NULL OR p_programa NOT IN ('HIPERTENSION', 'DIABETES') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El programa no existe: use HIPERTENSION o DIABETES';
+    END IF;
+
+    -- 2. Intervalo de 30, 60 o 90 días
+    IF p_intervalo_dias IS NULL OR p_intervalo_dias NOT IN (30, 60, 90) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El intervalo de control debe ser de 30, 60 o 90 días';
+    END IF;
+
+    -- 3. Paciente existe y está activo
+    IF NOT EXISTS (SELECT 1 FROM patients WHERE id = p_paciente) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente no existe';
+    END IF;
+    IF EXISTS (SELECT 1 FROM program_enrollments
+               WHERE patient_id = p_paciente AND discharge_reason = 'FALLECIMIENTO') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente no está activo (fallecido)';
+    END IF;
+
+    -- 4. Médico tratante existe y está activo
+    IF NOT EXISTS (SELECT 1 FROM doctors WHERE id = p_medico AND is_active = TRUE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El médico tratante no existe o no está activo';
+    END IF;
+
+    -- 5. Diagnóstico del programa confirmado en una atención de esa fecha o anterior
+    SET v_codigo = IF(p_programa = 'HIPERTENSION', 'I10', 'E11');
+    IF NOT EXISTS (
+        SELECT 1
+        FROM attention_diagnoses ad
+        JOIN cie10_codes c  ON c.id  = ad.cie10_code_id
+        JOIN attentions at  ON at.id = ad.attention_id
+        JOIN appointments a ON a.id  = at.appointment_id
+        WHERE a.patient_id = p_paciente
+          AND c.code = v_codigo
+          AND DATE(at.started_at) <= p_fecha
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente no tiene el diagnóstico del programa confirmado en una atención de esa fecha o anterior';
+    END IF;
+
+    -- 6. No está ya inscrito en ese programa (también lo protege el UNIQUE)
+    IF EXISTS (SELECT 1 FROM program_enrollments WHERE patient_id = p_paciente AND program = p_programa) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente ya está inscrito en ese programa';
+    END IF;
+
+    -- Todo o nada: inscripción + primer control de enfermería
+    START TRANSACTION;
+
+    INSERT INTO program_enrollments (patient_id, program, doctor_id, enrolled_on, control_interval_days)
+    VALUES (p_paciente, p_programa, p_medico, p_fecha, p_intervalo_dias);
+    SET p_inscripcion_id = LAST_INSERT_ID();
+
+    INSERT INTO program_controls (enrollment_id, control_type, scheduled_date, status)
+    VALUES (p_inscripcion_id, 'ENFERMERIA', DATE_ADD(p_fecha, INTERVAL p_intervalo_dias DAY), 'PROGRAMADO');
+
+    COMMIT;
+END $$
+
+DELIMITER ;
+
+-- Prueba que funciona: Oscar (paciente 23) tiene I10 en su atención del 2026-11-23
+CALL sp_inscribir_paciente_cronico(23, 'HIPERTENSION', 3, '2026-11-30', 30, @nueva);
+SELECT @nueva AS inscripcion_creada;
+SELECT id, patient_id, program, doctor_id, enrolled_on, control_interval_days, status
+FROM program_enrollments WHERE id = @nueva;                               -- 1 fila ACTIVA
+SELECT id, enrollment_id, control_type, scheduled_date, status
+FROM program_controls WHERE enrollment_id = @nueva;                       -- 1 control ENFERMERIA el 2026-12-30
+
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El programa no existe: use HIPERTENSION o DIABETES
+CALL sp_inscribir_paciente_cronico(3, 'ASMA', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El intervalo de control debe ser de 30, 60 o 90 días
+CALL sp_inscribir_paciente_cronico(3, 'DIABETES', 1, '2026-11-30', 45, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no existe
+CALL sp_inscribir_paciente_cronico(999, 'DIABETES', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no está activo (fallecido)
+CALL sp_inscribir_paciente_cronico(21, 'DIABETES', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El médico tratante no existe o no está activo   (médico 11, inactivo)
+CALL sp_inscribir_paciente_cronico(3, 'DIABETES', 11, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no tiene el diagnóstico del programa confirmado…   (Laura no tiene I10)
+CALL sp_inscribir_paciente_cronico(3, 'HIPERTENSION', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no tiene el diagnóstico del programa confirmado…   (Natalia: su E11 es del 26-nov, posterior al 1-nov)
+CALL sp_inscribir_paciente_cronico(24, 'DIABETES', 1, '2026-11-01', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente ya está inscrito en ese programa
+CALL sp_inscribir_paciente_cronico(1, 'HIPERTENSION', 1, '2026-11-30', 30, @x);
+
+-- No quedó nada a medias: siguen existiendo solo las 12 inscripciones (11 semilla + Oscar)
+SELECT COUNT(*) AS inscripciones FROM program_enrollments;               -- 12
+
+
+
+
+
+
+
+-- ---------------------------------------------------------------------
+-- 4.2 Procedimiento sp_inscribir_paciente_cronico
+--     "Paciente activo": la tabla patients no tiene columna de estado y no se puede modificar,
+--     así que se considera inactivo a quien tenga una inscripción egresada por FALLECIMIENTO.
+-- ---------------------------------------------------------------------
+DROP PROCEDURE IF EXISTS sp_inscribir_paciente_cronico;
+
+DELIMITER $$
+
+CREATE PROCEDURE sp_inscribir_paciente_cronico(
+    IN p_paciente BIGINT,
+    IN p_programa VARCHAR(20),
+    IN p_medico BIGINT,
+    IN p_fecha DATE,
+    IN p_intervalo_dias INT,
+    OUT p_inscripcion_id BIGINT
+)
+BEGIN
+    DECLARE v_codigo VARCHAR(7);
+
+    -- Si algo falla dentro de la transacción, se deshace todo y se muestra el error original.
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    SET p_inscripcion_id = NULL;
+
+    -- 1. El programa existe
+    IF p_programa IS NULL OR p_programa NOT IN ('HIPERTENSION', 'DIABETES') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El programa no existe: use HIPERTENSION o DIABETES';
+    END IF;
+
+    -- 2. Intervalo de 30, 60 o 90 días
+    IF p_intervalo_dias IS NULL OR p_intervalo_dias NOT IN (30, 60, 90) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El intervalo de control debe ser de 30, 60 o 90 días';
+    END IF;
+
+    -- 3. Paciente existe y está activo
+    IF NOT EXISTS (SELECT 1 FROM patients WHERE id = p_paciente) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente no existe';
+    END IF;
+    IF EXISTS (SELECT 1 FROM program_enrollments
+               WHERE patient_id = p_paciente AND discharge_reason = 'FALLECIMIENTO') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente no está activo (fallecido)';
+    END IF;
+
+    -- 4. Médico tratante existe y está activo
+    IF NOT EXISTS (SELECT 1 FROM doctors WHERE id = p_medico AND is_active = TRUE) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El médico tratante no existe o no está activo';
+    END IF;
+
+    -- 5. Diagnóstico del programa confirmado en una atención de esa fecha o anterior
+    SET v_codigo = IF(p_programa = 'HIPERTENSION', 'I10', 'E11');
+    IF NOT EXISTS (
+        SELECT 1
+        FROM attention_diagnoses ad
+        JOIN cie10_codes c  ON c.id  = ad.cie10_code_id
+        JOIN attentions at  ON at.id = ad.attention_id
+        JOIN appointments a ON a.id  = at.appointment_id
+        WHERE a.patient_id = p_paciente
+          AND c.code = v_codigo
+          AND DATE(at.started_at) <= p_fecha
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente no tiene el diagnóstico del programa confirmado en una atención de esa fecha o anterior';
+    END IF;
+
+    -- 6. No está ya inscrito en ese programa (también lo protege el UNIQUE)
+    IF EXISTS (SELECT 1 FROM program_enrollments WHERE patient_id = p_paciente AND program = p_programa) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El paciente ya está inscrito en ese programa';
+    END IF;
+
+    -- Todo o nada: inscripción + primer control de enfermería
+    START TRANSACTION;
+
+    INSERT INTO program_enrollments (patient_id, program, doctor_id, enrolled_on, control_interval_days)
+    VALUES (p_paciente, p_programa, p_medico, p_fecha, p_intervalo_dias);
+    SET p_inscripcion_id = LAST_INSERT_ID();
+
+    INSERT INTO program_controls (enrollment_id, control_type, scheduled_date, status)
+    VALUES (p_inscripcion_id, 'ENFERMERIA', DATE_ADD(p_fecha, INTERVAL p_intervalo_dias DAY), 'PROGRAMADO');
+
+    COMMIT;
+END $$
+
+DELIMITER ;
+
+-- Prueba que funciona: Oscar (paciente 23) tiene I10 en su atención del 2026-11-23
+CALL sp_inscribir_paciente_cronico(23, 'HIPERTENSION', 3, '2026-11-30', 30, @nueva);
+SELECT @nueva AS inscripcion_creada;
+SELECT id, patient_id, program, doctor_id, enrolled_on, control_interval_days, status
+FROM program_enrollments WHERE id = @nueva;                               -- 1 fila ACTIVA
+SELECT id, enrollment_id, control_type, scheduled_date, status
+FROM program_controls WHERE enrollment_id = @nueva;                       -- 1 control ENFERMERIA el 2026-12-30
+
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El programa no existe: use HIPERTENSION o DIABETES
+CALL sp_inscribir_paciente_cronico(3, 'ASMA', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El intervalo de control debe ser de 30, 60 o 90 días
+CALL sp_inscribir_paciente_cronico(3, 'DIABETES', 1, '2026-11-30', 45, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no existe
+CALL sp_inscribir_paciente_cronico(999, 'DIABETES', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no está activo (fallecido)
+CALL sp_inscribir_paciente_cronico(21, 'DIABETES', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El médico tratante no existe o no está activo   (médico 11, inactivo)
+CALL sp_inscribir_paciente_cronico(3, 'DIABETES', 11, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no tiene el diagnóstico del programa confirmado…   (Laura no tiene I10)
+CALL sp_inscribir_paciente_cronico(3, 'HIPERTENSION', 1, '2026-11-30', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente no tiene el diagnóstico del programa confirmado…   (Natalia: su E11 es del 26-nov, posterior al 1-nov)
+CALL sp_inscribir_paciente_cronico(24, 'DIABETES', 1, '2026-11-01', 30, @x);
+-- ⚠️ ESPERADO: ERROR 1644 (45000): El paciente ya está inscrito en ese programa
+CALL sp_inscribir_paciente_cronico(1, 'HIPERTENSION', 1, '2026-11-30', 30, @x);
+
+-- No quedó nada a medias: siguen existiendo solo las 12 inscripciones (11 semilla + Oscar)
+SELECT COUNT(*) AS inscripciones FROM program_enrollments;               -- 12
+
+
+
+
+
+
+-- ---------------------------------------------------------------------
+-- 4.3 Trigger trg_control_measurements_after_insert
+--     Escribe en program_alerts, que es OTRA tabla; por eso no cae en el error 1442.
+-- ---------------------------------------------------------------------
+DROP TRIGGER IF EXISTS trg_control_measurements_after_insert;
+
+DELIMITER $$
+
+CREATE TRIGGER trg_control_measurements_after_insert
+AFTER INSERT ON control_measurements
+FOR EACH ROW
+BEGIN
+    DECLARE v_estado VARCHAR(20);
+    DECLARE v_realizado DATETIME;
+    DECLARE v_inscripcion BIGINT;
+    DECLARE v_programa VARCHAR(20);
+    DECLARE v_min DECIMAL(6,2);
+    DECLARE v_max DECIMAL(6,2);
+    DECLARE v_hay_meta INT DEFAULT 0;
+
+    SELECT pc.status, pc.performed_at, pe.id, pe.program
+    INTO v_estado, v_realizado, v_inscripcion, v_programa
+    FROM program_controls pc
+    JOIN program_enrollments pe ON pe.id = pc.enrollment_id
+    WHERE pc.id = NEW.control_id;
+
+    IF v_estado <> 'REALIZADO' THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'No se pueden registrar mediciones en un control que no está REALIZADO';
+    END IF;
+
+    SELECT COUNT(*), MAX(min_value), MAX(max_value)
+    INTO v_hay_meta, v_min, v_max
+    FROM program_goals
+    WHERE program = v_programa AND indicator = NEW.indicator;
+
+    -- Sin meta en ese programa: se guarda, pero no es "fuera de meta"
+    IF v_hay_meta > 0
+       AND ((v_min IS NOT NULL AND NEW.value < v_min) OR (v_max IS NOT NULL AND NEW.value > v_max)) THEN
+        INSERT INTO program_alerts (enrollment_id, alert_type, measurement_id, alert_at, detail)
+        VALUES (v_inscripcion, 'FUERA_DE_META', NEW.id, v_realizado,
+                CONCAT(NEW.indicator, ' = ', NEW.value, '; meta ',
+                       IFNULL(v_min, '—'), ' a ', IFNULL(v_max, '—')));
+    END IF;
+END $$
+
+DELIMITER ;
+
+-- Pruebas
+SELECT COUNT(*) AS alertas_antes FROM program_alerts;                    -- 13
+
+-- ⚠️ ESPERADO: ERROR 1644 (45000): No se pueden registrar mediciones en un control que no está REALIZADO
+INSERT INTO control_measurements (control_id, indicator, value) VALUES (3, 'PRESION_SISTOLICA', 150);
+
+-- El control 10 (Martha, diabetes, vencido) se realiza y se registra una glucosa fuera de meta → alerta
+UPDATE program_controls SET status = 'REALIZADO', performed_at = '2026-11-25 09:00:00' WHERE id = 10;
+INSERT INTO control_measurements (control_id, indicator, value) VALUES (10, 'GLUCOSA_AYUNAS', 182);
+
+-- En meta (HbA1c 6.2 ≤ 6.9) → no genera alerta
+INSERT INTO control_measurements (control_id, indicator, value) VALUES (10, 'HBA1C', 6.2);
+
+-- Glucosa en un control de HIPERTENSION (sin meta en ese programa) → se guarda, sin alerta
+INSERT INTO control_measurements (control_id, indicator, value) VALUES (21, 'GLUCOSA_AYUNAS', 210);
+
+SELECT COUNT(*) AS alertas_despues FROM program_alerts;                  -- 14: solo una nueva
+SELECT id, enrollment_id, alert_type, measurement_id, alert_at, detail, status
+FROM program_alerts ORDER BY id DESC LIMIT 1;                            -- la de la glucosa 182
+
+
+
+
+-- ---------------------------------------------------------------------
+-- 4.4 Evento evt_alertar_sin_control_diario (usa la fecha de corte, no CURDATE)
+-- ---------------------------------------------------------------------
+DROP EVENT IF EXISTS evt_alertar_sin_control_diario;
+
+DELIMITER $$
+
+CREATE EVENT evt_alertar_sin_control_diario
+ON SCHEDULE EVERY 1 DAY STARTS CURRENT_TIMESTAMP + INTERVAL 2 SECOND
+DO
+BEGIN
+    DECLARE v_corte DATE DEFAULT '2026-11-30';
+
+    -- 1. Controles PROGRAMADO vencidos → INCUMPLIDO
+    UPDATE program_controls
+    SET status = 'INCUMPLIDO'
+    WHERE status = 'PROGRAMADO'
+      AND scheduled_date < v_corte;
+
+    -- 2. Alerta SIN_CONTROL para cada inscripción activa atrasada, sin repetir si ya tiene una abierta
+    INSERT INTO program_alerts (enrollment_id, alert_type, measurement_id, alert_at, detail)
+    SELECT pe.id, 'SIN_CONTROL', NULL, TIMESTAMP(v_corte),
+           CONCAT(fn_dias_sin_control(pe.id, v_corte), ' días sin control; intervalo ',
+                  pe.control_interval_days)
+    FROM program_enrollments pe
+    WHERE pe.status = 'ACTIVA'
+      AND fn_dias_sin_control(pe.id, v_corte) > pe.control_interval_days
+      AND NOT EXISTS (SELECT 1 FROM program_alerts pa
+                      WHERE pa.enrollment_id = pe.id
+                        AND pa.alert_type = 'SIN_CONTROL'
+                        AND pa.status = 'ABIERTA');
+END $$
+
+DELIMITER ;
+
+-- Prueba: antes
+SELECT id, enrollment_id, scheduled_date, status FROM program_controls WHERE id = 17;   -- PROGRAMADO (20-nov, vencido)
+SELECT COUNT(*) AS sin_control_antes FROM program_alerts WHERE alert_type = 'SIN_CONTROL';  -- 1 (Gustavo)
+
+SELECT SLEEP(4);
+
+-- Después de la primera ejecución
+SELECT id, enrollment_id, scheduled_date, status FROM program_controls WHERE id = 17;   -- INCUMPLIDO
+SELECT enrollment_id, detail, status FROM program_alerts WHERE alert_type = 'SIN_CONTROL';
+-- 2 filas: Gustavo (la que ya estaba, no se repite) y Gloria "87 días sin control; intervalo 60"
+
+-- Se vuelve a disparar: el número de alertas no cambia
+SELECT COUNT(*) AS total_alertas_1 FROM program_alerts;                  -- 15
+ALTER EVENT evt_alertar_sin_control_diario
+    ON SCHEDULE EVERY 1 DAY STARTS CURRENT_TIMESTAMP + INTERVAL 2 SECOND ENABLE;
+SELECT SLEEP(4);
+SELECT COUNT(*) AS total_alertas_2 FROM program_alerts;                  -- 15: no duplicó
+
+ALTER EVENT evt_alertar_sin_control_diario DISABLE;
+SELECT event_name, status, last_executed FROM information_schema.events
+WHERE event_schema = 'medicita_ips' AND event_name = 'evt_alertar_sin_control_diario';  -- DISABLED
